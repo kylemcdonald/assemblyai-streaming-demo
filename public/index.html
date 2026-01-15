@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AssemblyAI VAD Demo</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-900 text-white min-h-screen p-8">
+  <div class="max-w-3xl mx-auto">
+    <h1 class="text-3xl font-bold mb-6">AssemblyAI Real-Time Transcription</h1>
+
+    <!-- Controls -->
+    <div class="flex items-center gap-4 mb-6">
+      <button id="startBtn" class="bg-green-600 hover:bg-green-700 px-6 py-2 rounded-lg font-semibold">
+        Start Recording
+      </button>
+      <button id="stopBtn" class="bg-red-600 hover:bg-red-700 px-6 py-2 rounded-lg font-semibold hidden">
+        Stop Recording
+      </button>
+    </div>
+
+    <!-- Status Indicators -->
+    <div class="flex gap-4 mb-6">
+      <div class="flex items-center gap-2">
+        <span class="text-sm text-gray-400">Connection:</span>
+        <span id="connectionStatus" class="px-3 py-1 rounded-full text-sm bg-gray-700">Disconnected</span>
+      </div>
+      <div class="flex items-center gap-2">
+        <span class="text-sm text-gray-400">Voice:</span>
+        <span id="voiceStatus" class="px-3 py-1 rounded-full text-sm bg-gray-700">Idle</span>
+      </div>
+      <div class="flex items-center gap-2">
+        <span class="text-sm text-gray-400">Turn Confidence:</span>
+        <span id="turnConfidence" class="px-3 py-1 rounded-full text-sm bg-gray-700">-</span>
+      </div>
+    </div>
+
+    <!-- Transcript -->
+    <div class="bg-gray-800 rounded-lg p-4 min-h-[200px]">
+      <h2 class="text-lg font-semibold mb-2 text-gray-300">Transcript</h2>
+      <div id="transcript" class="text-lg leading-relaxed"></div>
+    </div>
+
+    <!-- Event Log (visible in UI) -->
+    <div class="mt-6 bg-gray-800 rounded-lg p-4">
+      <h2 class="text-lg font-semibold mb-2 text-gray-300">Events</h2>
+      <div id="eventLog" class="text-sm text-gray-400 max-h-[200px] overflow-y-auto font-mono"></div>
+    </div>
+  </div>
+
+  <script>
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const connectionStatus = document.getElementById('connectionStatus');
+    const voiceStatus = document.getElementById('voiceStatus');
+    const turnConfidence = document.getElementById('turnConfidence');
+    const transcriptDiv = document.getElementById('transcript');
+    const eventLog = document.getElementById('eventLog');
+
+    let ws = null;
+    let audioContext = null;
+    let mediaStream = null;
+    let processor = null;
+    let isRecording = false;
+
+    // Full transcript accumulator
+    let fullTranscript = '';
+
+    function logEvent(message) {
+      const time = new Date().toLocaleTimeString();
+      const line = document.createElement('div');
+      line.textContent = `[${time}] ${message}`;
+      eventLog.appendChild(line);
+      eventLog.scrollTop = eventLog.scrollHeight;
+    }
+
+    function setConnectionStatus(status, color) {
+      connectionStatus.textContent = status;
+      connectionStatus.className = `px-3 py-1 rounded-full text-sm ${color}`;
+    }
+
+    function setVoiceStatus(status, color) {
+      voiceStatus.textContent = status;
+      voiceStatus.className = `px-3 py-1 rounded-full text-sm ${color}`;
+    }
+
+    function floatTo16BitPCM(input) {
+      const output = new Int16Array(input.length);
+      for (let i = 0; i < input.length; i++) {
+        const s = Math.max(-1, Math.min(1, input[i]));
+        output[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      return output;
+    }
+
+    function downsampleBuffer(buffer, inputSampleRate, outputSampleRate) {
+      if (inputSampleRate === outputSampleRate) {
+        return buffer;
+      }
+      const ratio = inputSampleRate / outputSampleRate;
+      const newLength = Math.round(buffer.length / ratio);
+      const result = new Float32Array(newLength);
+      let offsetResult = 0;
+      let offsetBuffer = 0;
+      while (offsetResult < result.length) {
+        const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+        let accum = 0, count = 0;
+        for (let i = offsetBuffer; i < nextOffsetBuffer && i < buffer.length; i++) {
+          accum += buffer[i];
+          count++;
+        }
+        result[offsetResult] = accum / count;
+        offsetResult++;
+        offsetBuffer = nextOffsetBuffer;
+      }
+      return result;
+    }
+
+    async function startRecording() {
+      try {
+        // Connect WebSocket
+        ws = new WebSocket(`ws://${window.location.host}`);
+
+        ws.onopen = () => {
+          setConnectionStatus('Connected', 'bg-green-600');
+          logEvent('WebSocket connected to server');
+        };
+
+        ws.onmessage = (event) => {
+          const msg = JSON.parse(event.data);
+          console.log('Server message:', msg);
+
+          if (msg.type === 'status') {
+            logEvent(`Status: ${msg.message}`);
+            if (msg.message === 'Connected to AssemblyAI') {
+              setConnectionStatus('AssemblyAI Connected', 'bg-green-600');
+            }
+          } else if (msg.type === 'error') {
+            logEvent(`Error: ${msg.message}`);
+            setConnectionStatus('Error', 'bg-red-600');
+          } else if (msg.type === 'assemblyai') {
+            // Log full message to console
+            console.log('AssemblyAI Response:', JSON.stringify(msg.data, null, 2));
+
+            const data = msg.data;
+
+            // Handle different message types
+            if (data.type === 'Begin') {
+              logEvent(`Session started: ${data.id}`);
+            } else if (data.type === 'Turn') {
+              // Update transcript
+              if (data.transcript) {
+                // Show current turn's transcript
+                transcriptDiv.innerHTML = fullTranscript +
+                  '<span class="text-yellow-400">' + data.transcript + '</span>';
+              }
+
+              // Check voice activity
+              if (data.words && data.words.length > 0) {
+                setVoiceStatus('Speaking', 'bg-green-600');
+                logEvent(`Words received: "${data.transcript}"`);
+              }
+
+              // Check end of turn
+              if (data.end_of_turn) {
+                setVoiceStatus('Silent (Turn Ended)', 'bg-yellow-600');
+                logEvent(`End of turn detected (confidence: ${data.end_of_turn_confidence?.toFixed(2)})`);
+
+                // Add completed turn to full transcript
+                if (data.transcript) {
+                  fullTranscript += data.transcript + ' ';
+                  transcriptDiv.textContent = fullTranscript;
+                }
+              }
+
+              // Update confidence display
+              if (data.end_of_turn_confidence !== undefined) {
+                turnConfidence.textContent = data.end_of_turn_confidence.toFixed(2);
+              }
+            } else if (data.type === 'Termination') {
+              logEvent(`Session terminated. Audio duration: ${data.audio_duration_seconds}s`);
+            }
+          }
+        };
+
+        ws.onclose = () => {
+          setConnectionStatus('Disconnected', 'bg-gray-700');
+          logEvent('WebSocket disconnected');
+        };
+
+        ws.onerror = (error) => {
+          console.error('WebSocket error:', error);
+          logEvent('WebSocket error');
+        };
+
+        // Get microphone access
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            sampleRate: 16000
+          }
+        });
+
+        audioContext = new AudioContext({ sampleRate: 16000 });
+        const source = audioContext.createMediaStreamSource(mediaStream);
+
+        // Use ScriptProcessor for simplicity (deprecated but works)
+        processor = audioContext.createScriptProcessor(4096, 1, 1);
+
+        processor.onaudioprocess = (e) => {
+          if (!isRecording || ws.readyState !== WebSocket.OPEN) return;
+
+          const inputData = e.inputBuffer.getChannelData(0);
+
+          // Downsample if needed
+          const downsampled = downsampleBuffer(inputData, audioContext.sampleRate, 16000);
+
+          // Convert to 16-bit PCM
+          const pcmData = floatTo16BitPCM(downsampled);
+
+          // Send as binary
+          ws.send(pcmData.buffer);
+        };
+
+        source.connect(processor);
+        processor.connect(audioContext.destination);
+
+        isRecording = true;
+        startBtn.classList.add('hidden');
+        stopBtn.classList.remove('hidden');
+        setVoiceStatus('Listening', 'bg-blue-600');
+        logEvent('Recording started');
+
+      } catch (error) {
+        console.error('Error starting recording:', error);
+        logEvent(`Error: ${error.message}`);
+      }
+    }
+
+    function stopRecording() {
+      isRecording = false;
+
+      if (processor) {
+        processor.disconnect();
+        processor = null;
+      }
+
+      if (audioContext) {
+        audioContext.close();
+        audioContext = null;
+      }
+
+      if (mediaStream) {
+        mediaStream.getTracks().forEach(track => track.stop());
+        mediaStream = null;
+      }
+
+      if (ws) {
+        ws.close();
+        ws = null;
+      }
+
+      startBtn.classList.remove('hidden');
+      stopBtn.classList.add('hidden');
+      setVoiceStatus('Idle', 'bg-gray-700');
+      logEvent('Recording stopped');
+    }
+
+    startBtn.addEventListener('click', startRecording);
+    stopBtn.addEventListener('click', stopRecording);
+  </script>
+</body>
+</html>
