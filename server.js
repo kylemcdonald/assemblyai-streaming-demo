@@ -1,3 +1,5 @@
+require('dotenv').config();
+
 const express = require('express');
 const http = require('http');
 const WebSocket = require('ws');
@@ -7,7 +9,7 @@ const app = express();
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
 
-const ASSEMBLYAI_API_KEY = 'afe71b52bbd54e73821cc732ca08ab81';
+const ASSEMBLYAI_API_KEY = process.env.ASSEMBLYAI_API_KEY;
 const ASSEMBLYAI_WS_URL = `wss://streaming.assemblyai.com/v3/ws?token=${ASSEMBLYAI_API_KEY}`;
 
 app.use(express.static(path.join(__dirname, 'public')));

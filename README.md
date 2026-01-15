@@ -2,6 +2,15 @@
 
 A simple demo to test AssemblyAI's real-time transcription with voice activity detection (VAD) and turn detection capabilities.
 
+## Setup
+
+1. Create a `.env` file in the project root:
+   ```
+   ASSEMBLYAI_API_KEY=your_api_key_here
+   ```
+
+2. Replace `your_api_key_here` with your AssemblyAI API key from https://www.assemblyai.com/dashboard
+
 ## Usage
 
 ```bash
